@@ -42,14 +42,17 @@ The adapter reads the app's default model, sends it with the message, and verifi
 
 ## Desktop plan handoff
 
-The `handoff-agy` Codex skill uses `desktop_handoff.py` for a reviewed plan workflow without computer use:
+The `handoff-agy` Codex skill uses `desktop_handoff.py` to send a plan to the running Antigravity App with optional Codex review. On Windows, when the original Desktop RPC cannot connect, the runner sends through a temporary app-managed [`agentapi` sidecar](https://antigravity.google/docs/sidecars/). The sidecar opens a Desktop conversation and verifies its workspace before sending the plan. The runner reads Desktop's local conversation summary for status and its transcript for the final reply.
+
+For sidecar handoffs, open the checkout in Antigravity Desktop and start a conversation in that project so the bridge can identify the workspace. Use `--project-id` on `start` or `doctor` if more than one project matches the checkout. Antigravity may give the sidecar conversation its own project ID.
 
 ```powershell
 python desktop_handoff.py start --plan C:\path\project\plan.md --workspace C:\path\project --max-iterations 1 --review codex
+python desktop_handoff.py doctor --workspace C:\path\project
 python desktop_handoff.py status --run-id RUN_ID
 python desktop_handoff.py revise --run-id RUN_ID --feedback C:\path\feedback.md
 python desktop_handoff.py approve --run-id RUN_ID
 ```
 
-Poll `status` until `awaiting_review`, then read the plan checklist and its `Execution Report`. `revise` uses the same Desktop conversation. The bridge verifies the conversation's project and workspace URI before revisions and enforces the maximum number of turns. The normal `handoff-agy` skill requires plan approval before the initial handoff. Explicitly invoking `handoff-agy-force` authorizes immediate handoff without a separate approval step.
+Poll `status` until `awaiting_review` or `completed_unreviewed`, according to the selected review mode. `revise` uses the same Desktop conversation and respects the iteration limit. If the runner reports `dispatch_unconfirmed`, check the Desktop project before retrying. The normal `handoff-agy` skill requires plan approval before the initial handoff. Explicitly invoking `handoff-agy-force` authorizes immediate handoff without a separate approval step.
 
