@@ -38,13 +38,13 @@ python agy_desktop.py start --workspace C:\path\project --message "Pelajari proj
 python agy_desktop.py status --conversation-id CONVERSATION_ID
 ```
 
-The adapter reads the app's default model, sends it with the message, and verifies both project ID and workspace URI before sending. This is an internal Antigravity interface observed in Desktop 44.9.1, so it may change after an app update. On Windows, the bridge discovers the local port from Antigravity's running language server and checks the RPC before using it. Use `--base-url` to override discovery.
+The adapter reads the app's default model and verifies both project ID and workspace URI before sending. On Windows, the bridge matches Antigravity Desktop's daemon discovery record to its running language server and uses that record to authenticate to the local RPC. Older versions may expose their token in the local HTML. Use `--base-url` to select a specific endpoint.
 
 ## Desktop plan handoff
 
-The `handoff-agy` Codex skill uses `desktop_handoff.py` to send a plan to the running Antigravity App with optional Codex review. On Windows, when the original Desktop RPC cannot connect, the runner sends through a temporary app-managed [`agentapi` sidecar](https://antigravity.google/docs/sidecars/). The sidecar opens a Desktop conversation and verifies its workspace before sending the plan. The runner reads Desktop's local conversation summary for status and its transcript for the final reply.
+The `handoff-agy` Codex skill uses `desktop_handoff.py` to open a new conversation in an existing Antigravity Desktop Project with optional Codex review. Open the exact checkout as a Project in Desktop. Use `--project-id` on `start` or `doctor` if more than one Project matches the checkout. `doctor` checks the RPC connection and Project selection without opening a chat.
 
-For sidecar handoffs, open the checkout in Antigravity Desktop and start a conversation in that project so the bridge can identify the workspace. Use `--project-id` on `start` or `doctor` if more than one project matches the checkout. Antigravity may give the sidecar conversation its own project ID.
+New handoffs require the Desktop RPC connection. Handoffs previously created through an [`agentapi` sidecar](https://antigravity.google/docs/sidecars/) can still be polled and revised in their original conversations.
 
 ```powershell
 python desktop_handoff.py start --plan C:\path\project\plan.md --workspace C:\path\project --max-iterations 1 --review codex

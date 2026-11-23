@@ -12,13 +12,15 @@ import uuid
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 
 SERVICE = "exa.language_server_pb.LanguageServerService"
+DAEMON_DIR = Path.home() / ".gemini" / "antigravity" / "daemon"
+LOCAL_OPENER = build_opener(ProxyHandler({}))
 
 
-def desktop_base_urls():
+def desktop_listeners():
     """Find loopback listeners owned by Antigravity's language server."""
     if sys.platform != "win32":
         raise RuntimeError("Automatic Antigravity Desktop discovery requires Windows; use --base-url")
@@ -30,7 +32,7 @@ if ($antigravityProcessIds.Count -gt 0) {
     Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
         Where-Object { $antigravityProcessIds -contains $_.OwningProcess -and
             $_.LocalAddress -in @('127.0.0.1', '::1') } |
-        ForEach-Object { '{0}|{1}' -f $_.LocalAddress, $_.LocalPort } |
+        ForEach-Object { '{0}|{1}|{2}' -f $_.LocalAddress, $_.LocalPort, $_.OwningProcess } |
         Select-Object -Unique
 }
 """
@@ -43,35 +45,63 @@ if ($antigravityProcessIds.Count -gt 0) {
         raise RuntimeError("Could not inspect Antigravity Desktop listeners") from exc
     if result.returncode:
         raise RuntimeError("Could not inspect Antigravity Desktop listeners")
-    urls = []
+    listeners = []
     for line in result.stdout.splitlines():
-        address, separator, port = line.strip().partition("|")
-        if separator and port.isdecimal() and address in ("127.0.0.1", "::1"):
+        address, _, socket = line.strip().partition("|")
+        port, _, pid = socket.partition("|")
+        if port.isdecimal() and pid.isdecimal() and address in ("127.0.0.1", "::1"):
             host = "[::1]" if address == "::1" else address
-            urls.append(f"http://{host}:{port}")
-    return urls
+            listeners.append((f"http://{host}:{port}", int(pid)))
+    return listeners
+
+
+def daemon_token(base, pid):
+    # Desktop records credentials for its local RPC listener in this discovery file.
+    port = urlparse(base).port
+    try:
+        record = json.loads((DAEMON_DIR / f"hub_{port}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(record, dict) and record.get("pid") == pid and record.get("httpPort") == port:
+        token = record.get("csrfToken")
+        if isinstance(token, str) and token.strip():
+            return token
+    return None
 
 
 class DesktopClient:
     def __init__(self, base=None):
-        if base is not None:
-            self._connect(base)
-            return
         last_error = None
-        for candidate in desktop_base_urls():
+        if base is not None:
+            base = base.rstrip("/")
             try:
-                self._connect(candidate)
+                self._connect(base)
+                return
+            except RuntimeError as exc:
+                if sys.platform != "win32":
+                    raise
+                last_error = exc
+        for candidate, pid in desktop_listeners():
+            if base is not None and candidate != base:
+                continue
+            try:
+                token = daemon_token(candidate, pid)
+                if token:
+                    self.base, self.token = candidate, token
+                else:
+                    self._connect(candidate)
                 projects = self.call("ListProjects", {}, timeout=3)
                 if isinstance(projects, dict) and "projectIds" in projects:
                     return
             except (RuntimeError, OSError, URLError) as exc:
                 last_error = exc
-        raise RuntimeError("Antigravity Desktop local RPC service is unavailable") from last_error
+        raise RuntimeError("Antigravity Desktop local RPC service is unavailable. "
+                           "Open Antigravity Desktop and try again.") from last_error
 
     def _connect(self, base):
         self.base = base.rstrip("/")
         try:
-            with urlopen(self.base + "/", timeout=5) as response:
+            with LOCAL_OPENER.open(self.base + "/", timeout=5) as response:
                 html = response.read().decode("utf-8")
         except (OSError, URLError) as exc:
             raise RuntimeError("Antigravity Desktop local service is unavailable") from exc
@@ -84,11 +114,12 @@ class DesktopClient:
         request = Request(
             f"{self.base}/{SERVICE}/{method}",
             data=json.dumps(payload).encode("utf-8"),
-            headers={"content-type": "application/json", "x-codeium-csrf-token": self.token},
+            headers={"content-type": "application/json"},
             method="POST",
         )
+        request.add_unredirected_header("x-codeium-csrf-token", self.token)
         try:
-            with urlopen(request, timeout=timeout) as response:
+            with LOCAL_OPENER.open(request, timeout=timeout) as response:
                 return json.load(response)
         except HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
@@ -107,15 +138,39 @@ def same_folder(resource, uri):
     return unquote(urlparse(value).path).casefold() == unquote(urlparse(uri).path).casefold()
 
 
-def ensure_project(client, workspace):
+def matching_projects(client, workspace, project_id=None):
     uri = folder_uri(workspace)
-    ids = client.call("ListProjects", {}).get("projectIds", [])
-    if ids:
-        projects = client.call("ReadProjects", {"ids": ids}).get("projects", [])
-        for project in projects:
-            resources = project.get("projectResources", {}).get("resources", [])
-            if any(same_folder(resource, uri) for resource in resources):
-                return project, False
+    ids = [project_id] if project_id else client.call("ListProjects", {}).get("projectIds", [])
+    if not ids:
+        return []
+    projects = client.call("ReadProjects", {"ids": ids}).get("projects", [])
+    return [
+        project for project in projects
+        if not project.get("sidecar")
+        and any(same_folder(resource, uri)
+                for resource in project.get("projectResources", {}).get("resources", []))
+    ]
+
+
+def find_project(client, workspace, project_id=None):
+    matches = matching_projects(client, workspace, project_id)
+    if not matches:
+        if project_id:
+            raise RuntimeError(f"No regular Desktop project with ID {project_id} matches {workspace}")
+        raise RuntimeError(f"No existing Antigravity Desktop project matches {workspace}. "
+                           "Open the exact checkout as a Project in Antigravity Desktop.")
+    if len(matches) > 1:
+        ids = ", ".join(project["id"] for project in matches)
+        raise RuntimeError("More than one Antigravity Desktop project matches this checkout. "
+                           f"Pass --project-id. Matching IDs: {ids}")
+    return matches[0]
+
+
+def ensure_project(client, workspace):
+    matches = matching_projects(client, workspace)
+    if matches:
+        return matches[0], False
+    uri = folder_uri(workspace)
     project = {
         "id": str(uuid.uuid4()),
         "name": Path(workspace).resolve().name,
@@ -137,8 +192,7 @@ def default_model(client):
     return model
 
 
-def start_chat(client, project_id, workspace, message):
-    model = default_model(client)
+def open_chat(client, project_id, workspace, model):
     uri = folder_uri(workspace)
     conversation_id = str(uuid.uuid4())
     started = client.call("StartCascade", {
@@ -157,6 +211,12 @@ def start_chat(client, project_id, workspace, message):
     actual_uris = metadata.get("metadata", {}).get("workspaceUris", [])
     if not any(same_folder({"folderUri": actual}, uri) for actual in actual_uris):
         raise RuntimeError("Conversation is not bound to the expected workspace; no message was sent")
+    return conversation_id
+
+
+def start_chat(client, project_id, workspace, message):
+    model = default_model(client)
+    conversation_id = open_chat(client, project_id, workspace, model)
     send_message(client, conversation_id, message, model)
     return conversation_id, model
 

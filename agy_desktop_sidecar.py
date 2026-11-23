@@ -1,4 +1,4 @@
-"""Send Desktop handoffs through Antigravity's app-managed agentapi sidecar."""
+"""Read and revise existing Desktop handoffs created by an agentapi sidecar."""
 
 import json
 import shutil
@@ -32,37 +32,6 @@ def summaries(query, parameters=()):
             return connection.execute(query, parameters).fetchall()
     except sqlite3.Error as exc:
         raise RuntimeError("Cannot read Antigravity Desktop's local conversation status") from exc
-
-
-def find_project(workspace, project_id=None):
-    generated_projects = set()
-    if not project_id:
-        for path in state_root().glob("*.json"):
-            try:
-                run = json.loads(path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                continue
-            if run.get("anchor_project_id") and run.get("project_id") != run["anchor_project_id"]:
-                generated_projects.add(run["project_id"])
-    rows = summaries(
-        "SELECT project_id, conversation_id, workspace_uris FROM conversation_summaries "
-        "WHERE project_id <> '' ORDER BY last_modified_time DESC"
-    )
-    matches = {}
-    for row in rows:
-        if row["project_id"] in generated_projects:
-            continue
-        if project_id and row["project_id"] != project_id:
-            continue
-        if matching_workspace(json.loads(row["workspace_uris"] or "[]"), workspace):
-            matches.setdefault(row["project_id"], row["conversation_id"])
-    if not matches:
-        raise RuntimeError("Open the exact checkout in an Antigravity Desktop project and start a "
-                           "conversation there so the bridge can verify its project and workspace")
-    if len(matches) > 1:
-        raise RuntimeError("More than one Antigravity Desktop project matches this checkout. Pass --project-id. "
-                           f"Matching IDs: {', '.join(matches)}")
-    return next(iter(matches.items()))
 
 
 def conversation_status(conversation_id):
@@ -206,25 +175,12 @@ def _call_agentapi(*args):
     return payload["response"]
 
 
-def _verify_workspace(conversation_id, request, expected_project=None):
+def _verify_workspace(conversation_id, request):
     response = _call_agentapi("get-conversation-metadata", conversation_id)
     metadata = response.get("conversationMetadata", {}).get("metadata", {})
-    project_id = metadata.get("projectId")
-    if (not project_id or (expected_project and project_id != expected_project)
+    if (metadata.get("projectId") != request["project_id"]
             or not matching_workspace(metadata.get("workspaceUris", []), request["workspace"])):
         raise RuntimeError("Antigravity Desktop conversation does not match the requested project and checkout")
-    return project_id
-
-
-def _wait_for_ready(conversation_id):
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        summary = conversation_status(conversation_id)
-        if (summary and summary["status"] == IDLE and not summary["not_fully_idle"]
-                and last_response(conversation_id, 0)):
-            return summary["step_count"]
-        time.sleep(0.5)
-    raise RuntimeError("Antigravity Desktop did not finish opening the verified conversation")
 
 
 def _work(folder):
@@ -234,22 +190,10 @@ def _work(folder):
     conversation_id = request["conversation_id"]
     result = {}
     try:
-        _verify_workspace(conversation_id, request, request["project_id"])
-        if request["action"] == "start":
-            response = _call_agentapi(
-                "new-conversation", "--",
-                "This is a bridge connection check. Reply Ready. Do not use tools or change files.",
-            )
-            new_id = response.get("newConversation", {}).get("conversationId")
-            if not new_id:
-                raise RuntimeError("Antigravity Desktop did not return a new conversation ID. "
-                                   "Check the Desktop project before retrying.")
-            conversation_id = str(uuid.UUID(new_id))
-            result["conversation_id"] = conversation_id
-            result["project_id"] = _verify_workspace(conversation_id, request)
-            result["before_step"] = _wait_for_ready(conversation_id)
-        if request["action"] in ("start", "revise"):
-            _call_agentapi("send-message", "--", conversation_id, request["prompt"])
+        if request.get("action") != "revise":
+            raise RuntimeError("The sidecar can only revise an existing Desktop handoff")
+        _verify_workspace(conversation_id, request)
+        _call_agentapi("send-message", "--", conversation_id, request["prompt"])
         result["conversation_id"] = conversation_id
     except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
         result["error"] = str(exc) if isinstance(exc, (RuntimeError, ValueError)) else type(exc).__name__

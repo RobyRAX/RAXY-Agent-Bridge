@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import agy_desktop_sidecar as sidecar
-from agy_desktop import DesktopClient, ensure_project, folder_uri, same_folder, send_message, start_chat
+from agy_desktop import DesktopClient, default_model, find_project, folder_uri, open_chat, same_folder, send_message
 from bridge import load, plan_digest, plan_instructions, save
 
 
@@ -69,28 +69,13 @@ def refresh_sidecar(run):
     return run
 
 
-def launch_sidecar(run, prompt, conversation_id, *, revision=False):
-    if not revision:
-        run["anchor_project_id"] = run["project_id"]
+def dispatch(run, send):
     for key in ("agent_status", "num_steps", "dispatch_error", "last_result", "plan_updated"):
         run.pop(key, None)
     run["status"] = "dispatching"
     save(run)
     try:
-        result = sidecar.invoke(run["project_id"], {
-            "action": "revise" if revision else "start",
-            "conversation_id": conversation_id,
-            "workspace": run["workspace"],
-            "prompt": prompt,
-        })
-        if result.get("conversation_id"):
-            run["conversation_id"] = result["conversation_id"]
-        if not revision and result.get("project_id"):
-            run["project_id"] = result["project_id"]
-        if "before_step" in result:
-            run["before_step"] = result["before_step"]
-        if result.get("error"):
-            raise RuntimeError(result["error"])
+        send()
     except (RuntimeError, ValueError, OSError) as exc:
         run["status"] = "dispatch_unconfirmed"
         run["dispatch_error"] = str(exc)
@@ -100,39 +85,34 @@ def launch_sidecar(run, prompt, conversation_id, *, revision=False):
     save(run)
 
 
+def send_sidecar_revision(run, prompt):
+    result = sidecar.invoke(run["project_id"], {
+        "action": "revise",
+        "conversation_id": run["conversation_id"],
+        "workspace": run["workspace"],
+        "prompt": prompt,
+    })
+    if result.get("error"):
+        raise RuntimeError(result["error"])
+
+
 def start_run(args, plan, workspace):
-    client = None
-    if args.project_id is None:
-        try:
-            client = DesktopClient(args.base_url)
-        except RuntimeError:
-            if args.base_url is not None:
-                raise
-    if client is not None:
-        project, _ = ensure_project(client, workspace)
-        project_id = project["id"]
-    else:
-        project_id, anchor = sidecar.find_project(workspace, args.project_id)
+    client = DesktopClient(args.base_url)
+    project = find_project(client, workspace, args.project_id)
     run = {
-        "id": str(uuid.uuid4()), "transport": "agy-desktop", "plan": str(plan),
-        "workspace": str(workspace), "project_id": project_id, "conversation_id": None,
-        "max_iterations": args.max_iterations, "iterations": 0, "status": "starting",
+        "id": str(uuid.uuid4()), "transport": "agy-desktop", "desktop_backend": "rpc", "plan": str(plan),
+        "workspace": str(workspace), "project_id": project["id"],
+        "max_iterations": args.max_iterations, "iterations": 0,
         "plan_before": None, "review": args.review, "created_at": datetime.now(timezone.utc).isoformat(),
     }
     run["plan_before"] = plan_digest(run)
     prompt = (f"Implement the approved plan only in this workspace: {workspace}. "
               "Verify that the mounted workspace is exactly this checkout before editing. "
               "If it does not match, stop and report the mismatch. Follow its workspace rules. "
-              + plan_instructions(run))
-    if client is not None:
-        run["conversation_id"], run["model"] = start_chat(
-            client, project_id, workspace, prompt + plan.read_text(encoding="utf-8")
-        )
-        run["status"] = "running"
-        save(run)
-    else:
-        run["desktop_backend"] = "sidecar"
-        launch_sidecar(run, prompt + "Read the complete plan file before starting implementation.", anchor)
+              + plan_instructions(run) + plan.read_text(encoding="utf-8"))
+    run["model"] = default_model(client)
+    run["conversation_id"] = open_chat(client, project["id"], workspace, run["model"])
+    dispatch(run, lambda: send_message(client, run["conversation_id"], prompt, run["model"]))
     return run
 
 
@@ -145,8 +125,8 @@ def main():
     start.add_argument("--workspace", required=True)
     start.add_argument("--max-iterations", type=int, default=1)
     start.add_argument("--review", choices=("codex", "none"), required=True)
-    start.add_argument("--project-id", help="Select an existing Desktop project for sidecar handoff")
-    doctor = sub.add_parser("doctor", help="Verify an existing Desktop project through agentapi without sending a prompt")
+    start.add_argument("--project-id", help="Select an existing Desktop project that matches the checkout")
+    doctor = sub.add_parser("doctor", help="Verify an existing Desktop project without sending a prompt")
     doctor.add_argument("--workspace", required=True)
     doctor.add_argument("--project-id")
     for name in ("status", "approve"):
@@ -162,18 +142,13 @@ def main():
             raise ValueError("Plan must be a file inside the workspace")
         if args.max_iterations < 1:
             raise ValueError("Maximum iterations must be at least 1")
-        if args.base_url is not None and args.project_id is not None:
-            raise ValueError("--base-url and --project-id select different Desktop transports")
         run = start_run(args, plan, workspace)
     elif args.command == "doctor":
         workspace = Path(args.workspace).resolve()
-        project_id, anchor = sidecar.find_project(workspace, args.project_id)
-        result = sidecar.invoke(project_id, {"action": "doctor", "conversation_id": anchor,
-                                             "workspace": str(workspace)})
-        if result.get("error"):
-            raise RuntimeError(result["error"])
-        run = {"status": "connected", "desktop_backend": "sidecar", "project_id": project_id,
-               "workspace": str(workspace)}
+        client = DesktopClient(args.base_url)
+        project = find_project(client, workspace, args.project_id)
+        run = {"status": "connected", "desktop_backend": "rpc", "project_id": project["id"],
+               "project_name": project["name"], "workspace": str(workspace)}
     else:
         run = load(args.run_id)
         if run.get("transport") != "agy-desktop":
@@ -201,14 +176,12 @@ def main():
                 if summary is None:
                     raise RuntimeError("Desktop conversation is not available for revision")
                 run["before_step"] = summary["step_count"]
-                launch_sidecar(run, prompt, run["conversation_id"], revision=True)
+                dispatch(run, lambda: send_sidecar_revision(run, prompt))
             else:
                 if client is None:
                     client = DesktopClient(args.base_url)
                 verify_conversation(client, run)
-                send_message(client, run["conversation_id"], prompt, run.get("model"))
-                run["status"] = "running"
-                save(run)
+                dispatch(run, lambda: send_message(client, run["conversation_id"], prompt, run.get("model")))
         elif args.command == "approve":
             if run.get("review", "codex") != "codex":
                 raise ValueError("An unreviewed run cannot be approved by Codex")
