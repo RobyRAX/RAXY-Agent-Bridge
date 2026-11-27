@@ -16,6 +16,8 @@ To use these skills from this checkout, copy or link each skill folder into your
 
 ## Commands
 
+For a normal handoff, Codex shares the written plan and waits for Robby to explicitly approve its implementation. This approval is handled in the Codex chat. The Python `start` commands dispatch immediately once called.
+
 Before every normal or force handoff, Codex asks Robby to choose `Codex Review` or `No Codex Review` unless he already chose for that handoff. Both CLI and Desktop `start` require `--review codex` or `--review none`; there is no default. In no-review mode, AGY's first completed turn receives status `completed_unreviewed`. Codex reports the run ID, plan path, and AGY outcome without reviewing or approving the work. `revise` and `approve` reject no-review runs. The choice cannot change during a run; existing runs without a stored choice use Codex review.
 
 ```powershell

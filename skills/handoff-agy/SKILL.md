@@ -5,9 +5,11 @@ description: Use when Robby has approved a written implementation plan and wants
 
 # Handoff to Antigravity Desktop
 
+**Wait for explicit approval of the written plan.** If Robby has yet to approve implementation of the specific plan, write or locate the plan, share its link and scope, ask him to approve implementation, and end the turn. Resume only after he explicitly approves that plan. A request to fix something, invoking `$handoff-agy`, and choosing `Codex Review` or `No Codex Review` each leave plan approval pending on their own. Keep `start` on hold even if the plan was just written and the review mode is already known.
+
 Before invoking `start`, ask Robby whether he wants `Codex Review` or `No Codex Review` at the end, and wait for his answer. If he already explicitly chose for this handoff, use that choice. Do not infer it from a previous handoff. Add the required `--review codex` or `--review none` to `start`. In no-review mode, poll until `completed_unreviewed`, then report the run ID, plan path, and AGY outcome. Stop without reading the implementation, revising, approving, or claiming verification. Steps 4-6 below apply only to Codex review mode.
 
-Use after the user approves implementation of a written plan. Run `<repo-root>\desktop_handoff.py` while Antigravity Desktop is open. The runner uses the Desktop RPC to open a new conversation in an existing Project that contains the exact checkout. Do not use computer use or AGY CLI headless sessions.
+Run `<repo-root>\desktop_handoff.py` while Antigravity Desktop is open. The runner uses the Desktop RPC to open a new conversation in an existing Project that contains the exact checkout. Do not use computer use or AGY CLI headless sessions.
 
 1. Identify the approved plan file and project checkout. The plan must be inside that checkout. Respect project instructions and Robby's verification preferences. Do not hand off a planning-only request.
 2. Use the user's maximum iteration count, or default to 1. Run `python desktop_handoff.py start --plan <absolute-plan-path> --workspace <absolute-checkout-path> --max-iterations <count> --review <codex|none>` from the bridge directory. Keep the returned run ID and conversation ID. If multiple Desktop projects match the checkout, use `--project-id` for the intended project. `python desktop_handoff.py doctor --workspace <absolute-checkout-path>` checks the RPC connection and Project selection without opening a chat.
