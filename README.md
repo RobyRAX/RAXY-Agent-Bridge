@@ -25,11 +25,14 @@ python bridge.py start --plan C:\path\plan.md --workspace C:\path\project --max-
 python bridge.py revise --run-id RUN_ID --feedback C:\path\feedback.md
 python bridge.py approve --run-id RUN_ID
 python bridge.py status --run-id RUN_ID
+python bridge.py report --run-id RUN_ID
 ```
 
 The default limit is 1 iteration when `--max-iterations` is omitted. Each `start` or `revise` call consumes one iteration and returns JSON. `plan_updated` indicates whether Antigravity changed the plan during that turn. Codex reads the updated checklist and report, checks any claims that need verification, then approves or creates feedback for another turn. At the iteration limit, further `revise` calls fail. Run records are kept under `%LOCALAPPDATA%\RaxyAgentBridge\runs` on Windows.
 
-Antigravity headless mode may deny actions that require interactive permission while still reporting a successful turn. Review the returned `diagnostics` and workspace changes before approving. Configure scoped Antigravity permissions separately if needed.
+The CLI's final summary is returned in `last_result`. When the implementation response is empty, the bridge asks the same Antigravity conversation for a summary from its history and keeps permission diagnostics from the implementation turn in `diagnostics`. If the summary still cannot be obtained, `report_error` explains why. Use `report` to recover a missing summary for a finished handoff, including older `completed_unreviewed` runs. Report recovery does not consume an implementation iteration or update the plan checklist.
+
+Antigravity headless mode may deny actions that require interactive permission while still reporting a successful turn. With Codex Review, check the returned `diagnostics` and workspace changes before approving. Configure scoped Antigravity permissions separately if needed.
 
 ## Experimental Desktop RPC
 

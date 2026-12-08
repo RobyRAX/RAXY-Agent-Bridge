@@ -21,9 +21,12 @@ def save(run):
     root = state_root()
     root.mkdir(parents=True, exist_ok=True)
     path = root / (run["id"] + ".json")
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(run, indent=2, ensure_ascii=False), encoding="utf-8")
-    temporary.replace(path)
+    temporary = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps(run, indent=2, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def load(run_id):
@@ -42,26 +45,35 @@ def plan_digest(run):
 
 
 def plan_instructions(run):
-    closing = ("Your final response may be brief because Codex will review the plan file."
-               if run.get("review", "codex") == "codex" else
-               "Your final response should summarize the outcome for Robby because Codex will not review the result.")
     return (f"The authoritative plan file is {run['plan']}. Edit this file as you work. "
             "Mark a checklist item [x] only after its work is complete; leave incomplete items [ ] and explain why. "
             "Keep the existing plan and spec requirements intact. Add or update a '## Execution Report' section "
             "at the end of the plan with concise English notes on changed files, verification actually performed, "
-            "remaining issues, and any checklist items left open. Do not claim verification you did not perform. "
-            "Save the plan before ending your turn. " + closing + "\n\n")
+            "remaining issues, and any checklist items left open. Save the plan before ending your turn. "
+            "Always send a concise final response in English with what changed, what you verified, and what remains. "
+            "Send that response even if a tool is denied or you could not update the plan. "
+            "If a denial blocks further work, give the final response directly as text. "
+            "Do not claim verification you did not perform.\n\n")
 
 
-def invoke_agy(run, prompt):
+def invoke_agy(run, prompt, *, report_only=False):
     executable = shutil.which("agy")
     if not executable:
         raise RuntimeError("Antigravity CLI (agy) was not found on PATH")
     command = [executable, "--print", prompt, "--output-format", "json"]
     if run.get("conversation_id"):
         command += ["--conversation", run["conversation_id"]]
+    if report_only:
+        settings = {
+            "toolPermission": "strict",
+            "permissions": {"deny": ["command(*)", "write_file(*)", "mcp(*)"]},
+        }
+        command += ["--settings", json.dumps(settings), "--disable-slash-commands", "--print-timeout", "60s"]
     try:
-        result = subprocess.run(command, cwd=run["workspace"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        result = subprocess.run(command, cwd=run["workspace"], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=90 if report_only else None)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Antigravity CLI timed out while recovering the final report") from exc
     except OSError as exc:
         raise RuntimeError(f"Could not start Antigravity CLI: {exc}") from exc
     try:
@@ -73,6 +85,26 @@ def invoke_agy(run, prompt):
     if not payload.get("conversation_id"):
         raise RuntimeError("Antigravity did not return a conversation ID")
     return payload, result.stderr.strip()
+
+
+def recover_report(run):
+    prompt = ("Return a concise final execution report for the previous implementation turn in English. "
+              "Use only the conversation history. Do not use tools, inspect files, write a plan, or continue "
+              "implementation. Summarize changes you actually made, verification you actually performed, "
+              "and any denied actions or unfinished work. Mark anything you cannot establish as unknown. "
+              "Return the report in your final response even if the work was incomplete.")
+    try:
+        result, diagnostics = invoke_agy(run, prompt, report_only=True)
+        if result["conversation_id"] != run["conversation_id"]:
+            raise RuntimeError("Antigravity returned a report for a different conversation")
+        report = (result.get("response") or "").strip()
+        if not report:
+            raise RuntimeError(diagnostics or "Antigravity returned an empty final report")
+    except RuntimeError as exc:
+        run["report_error"] = str(exc)
+    else:
+        run["last_result"] = report
+        run.pop("report_error", None)
 
 
 def run_turn(run, prompt):
@@ -93,10 +125,15 @@ def run_turn(run, prompt):
     run["iterations"] += 1
     run["status"] = "awaiting_review" if run.get("review", "codex") == "codex" else "completed_unreviewed"
     run["updated_at"] = datetime.now(timezone.utc).isoformat()
-    run["last_result"] = result.get("response", "")
+    run["last_result"] = (result.get("response") or "").strip()
     run["diagnostics"] = diagnostics
     run["plan_updated"] = plan_digest(run) != before
-    save(run)
+    run.pop("report_error", None)
+    try:
+        if not run["last_result"]:
+            recover_report(run)
+    finally:
+        save(run)
     return run
 
 
@@ -115,6 +152,8 @@ def main():
     approve.add_argument("--run-id", required=True)
     status = sub.add_parser("status")
     status.add_argument("--run-id", required=True)
+    report = sub.add_parser("report", help="Recover a missing final report for a finished CLI run")
+    report.add_argument("--run-id", required=True)
     args = parser.parse_args()
 
     if args.command == "start":
@@ -153,7 +192,16 @@ def main():
                 raise ValueError("Only a run awaiting review can be approved")
             run["status"] = "approved"
             save(run)
+        elif args.command == "report":
+            if run["status"] not in ("completed_unreviewed", "approved") or not run.get("conversation_id"):
+                raise ValueError("Report recovery requires a finished Antigravity CLI run")
+            if not (run.get("last_result") or "").strip():
+                recover_report(run)
+                if run.get("last_result"):
+                    save(run)
     print(json.dumps(run, indent=2, ensure_ascii=False))
+    if args.command == "report" and run.get("report_error"):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
