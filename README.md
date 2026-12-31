@@ -47,7 +47,9 @@ The adapter reads the app's default model and verifies both project ID and works
 
 ## Desktop plan handoff
 
-The `handoff-agy` Codex skill uses `desktop_handoff.py` to open a new conversation in an existing Antigravity Desktop Project with optional Codex review. Open the exact checkout as a Project in Desktop. Use `--project-id` on `start` or `doctor` if more than one Project matches the checkout. `doctor` checks the RPC connection and Project selection without opening a chat.
+The `handoff-agy` Codex skill uses `desktop_handoff.py` to open a new conversation in an existing Antigravity Desktop Project with optional Codex review. Open the exact checkout as a Project in Desktop. Use `--project-id` on `start` or `doctor` if more than one Project matches the checkout.
+
+New Desktop handoffs use **Gemini Helium (High)** by default. Pass a Desktop model label or ID to `start --model` to use a different model for that run. Revisions reuse the run's model. If Desktop does not list the selected model, the bridge stops before opening a chat. Use `doctor` to check the connection, project, and selected model without opening a chat.
 
 New handoffs require the Desktop RPC connection. Handoffs previously created through an [`agentapi` sidecar](https://antigravity.google/docs/sidecars/) can still be polled and revised in their original conversations.
 

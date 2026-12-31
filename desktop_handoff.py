@@ -8,8 +8,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import agy_desktop_sidecar as sidecar
-from agy_desktop import DesktopClient, default_model, find_project, folder_uri, open_chat, same_folder, send_message
+from agy_desktop import DesktopClient, find_project, folder_uri, open_chat, same_folder, send_message
 from bridge import load, plan_digest, plan_instructions, save
+
+
+DEFAULT_HANDOFF_MODEL = "gemini-helium-high"
+
+
+def resolve_handoff_model(client, selection):
+    requested = selection.strip().casefold()
+    configs = client.call("GetCascadeModelConfigData", {}).get("clientModelConfigs", [])
+    for config in configs:
+        label = config.get("label", "")
+        model_id = config.get("modelId", "")
+        model = config.get("modelOrAlias", {}).get("model")
+        if model and requested and requested in (label.casefold(), model_id.casefold()):
+            return model, label or model_id
+    raise ValueError(f"Desktop model {selection!r} is unavailable. Use --model with a model listed in AGY Desktop.")
 
 
 def verify_conversation(client, run):
@@ -99,20 +114,21 @@ def send_sidecar_revision(run, prompt):
 def start_run(args, plan, workspace):
     client = DesktopClient(args.base_url)
     project = find_project(client, workspace, args.project_id)
+    model, model_label = resolve_handoff_model(client, args.model)
     run = {
         "id": str(uuid.uuid4()), "transport": "agy-desktop", "desktop_backend": "rpc", "plan": str(plan),
         "workspace": str(workspace), "project_id": project["id"],
         "max_iterations": args.max_iterations, "iterations": 0,
         "plan_before": None, "review": args.review, "created_at": datetime.now(timezone.utc).isoformat(),
+        "model": model, "model_label": model_label,
     }
     run["plan_before"] = plan_digest(run)
     prompt = (f"Implement the approved plan only in this workspace: {workspace}. "
               "Verify that the mounted workspace is exactly this checkout before editing. "
               "If it does not match, stop and report the mismatch. Follow its workspace rules. "
               + plan_instructions(run) + plan.read_text(encoding="utf-8"))
-    run["model"] = default_model(client)
-    run["conversation_id"] = open_chat(client, project["id"], workspace, run["model"])
-    dispatch(run, lambda: send_message(client, run["conversation_id"], prompt, run["model"]))
+    run["conversation_id"] = open_chat(client, project["id"], workspace, model)
+    dispatch(run, lambda: send_message(client, run["conversation_id"], prompt, model))
     return run
 
 
@@ -126,9 +142,12 @@ def main():
     start.add_argument("--max-iterations", type=int, default=1)
     start.add_argument("--review", choices=("codex", "none"), required=True)
     start.add_argument("--project-id", help="Select an existing Desktop project that matches the checkout")
-    doctor = sub.add_parser("doctor", help="Verify an existing Desktop project without sending a prompt")
+    doctor = sub.add_parser("doctor", help="Verify a Desktop project and model without sending a prompt")
     doctor.add_argument("--workspace", required=True)
     doctor.add_argument("--project-id")
+    for command in (start, doctor):
+        command.add_argument("--model", default=DEFAULT_HANDOFF_MODEL,
+                             help="Desktop model label or ID (default: Gemini Helium (High))")
     for name in ("status", "approve"):
         sub.add_parser(name).add_argument("--run-id", required=True)
     revise = sub.add_parser("revise")
@@ -147,8 +166,10 @@ def main():
         workspace = Path(args.workspace).resolve()
         client = DesktopClient(args.base_url)
         project = find_project(client, workspace, args.project_id)
+        model, model_label = resolve_handoff_model(client, args.model)
         run = {"status": "connected", "desktop_backend": "rpc", "project_id": project["id"],
-               "project_name": project["name"], "workspace": str(workspace)}
+               "project_name": project["name"], "workspace": str(workspace),
+               "model": model, "model_label": model_label}
     else:
         run = load(args.run_id)
         if run.get("transport") != "agy-desktop":
